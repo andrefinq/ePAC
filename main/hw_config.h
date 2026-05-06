@@ -53,6 +53,27 @@
 #define HSPI2_PIN           33
 #define LED_BUILTIN         2
 
+/* ===== DEFINIÇÕES DO MENU ===== */
+
+// Estados do menu
+#define MENU_MAIN           0
+#define MENU_DEV            1
+#define MENU_RUN            2
+#define MENU_CALIBRATE      3
+#define MENU_SHUTDOWN       4
+#define MENU_CAL_LOOP       5
+#define MENU_CAL_VOLT       6
+#define MENU_CAL_WARNING    7
+
+// Botões (bits)
+#define BTN_NONE            0
+#define BTN_DIR             1  // Direita
+#define BTN_FUN             2  // Função
+#define BTN_ESQ             4  // Esquerda
+
+// Tempo para hold (em ticks)
+#define BTN_HOLD_TIME       50  // ~5 segundos em 10Hz
+
 /* ===== CONFIGURAÇÕES FREEITOS ===== */
 #define WEBSERVER_TASK_STACK_SIZE   10000
 #define WEBSERVER_TASK_PRIORITY     1

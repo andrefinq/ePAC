@@ -92,7 +92,7 @@ static esp_err_t lcd_clear(void)
     return ESP_OK;
 }
 
-static esp_err_t lcd_set_cursor(uint8_t row, uint8_t col)
+esp_err_t lcd_set_cursor(uint8_t row, uint8_t col)
 {
     if (row > 1) {
         return ESP_FAIL;
@@ -100,7 +100,7 @@ static esp_err_t lcd_set_cursor(uint8_t row, uint8_t col)
     return lcd_command(lcd_line_addresses[row] + col);
 }
 
-static esp_err_t lcd_print(const char *text)
+esp_err_t lcd_print(const char *text)
 {
     while (*text) {
         esp_err_t err = lcd_write_char(*text++);

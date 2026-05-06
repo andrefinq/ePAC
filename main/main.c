@@ -10,8 +10,14 @@
 #include <esp_task_wdt.h>
 #include <driver/gpio.h>
 
+#include <esp_wifi.h>
+#include <esp_event.h>
+#include <esp_http_server.h>
+#include <nvs_flash.h>
+
 #include "hw_config.h"
 #include "hw_init.h"
+#include "menu.h"
 
 static const char *TAG = "ePAC_MAIN";
 
@@ -20,6 +26,9 @@ system_status_t sysStatus = {0};
 
 // Semaphore para SD Card access
 SemaphoreHandle_t sdMutex = NULL;
+
+// HTTP server handle
+httpd_handle_t server = NULL;
 
 /* ===== FUNÇÃO AUXILIAR DE LOG ===== */
 void log_println(const char *msg)
@@ -42,6 +51,211 @@ void fatal_error(void)
         gpio_set_level(LED_BUILTIN, 0);
         vTaskDelay(pdMS_TO_TICKS(200));
     }
+}
+
+// Handler para página principal
+static esp_err_t root_handler(httpd_req_t *req)
+{
+    const char *html = "<!DOCTYPE html>"
+        "<html><head>"
+        "<title>ePAC Control</title>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<style>"
+        "body{font-family:Arial;text-align:center;margin:20px;}"
+        "h1{color:#333;}"
+        ".button{display:inline-block;padding:15px 30px;margin:10px;"
+        "font-size:18px;border:none;border-radius:5px;cursor:pointer;}"
+        ".btn-dir{background:#4CAF50;color:white;}"
+        ".btn-fun{background:#2196F3;color:white;}"
+        ".btn-esq{background:#f44336;color:white;}"
+        ".status{margin:20px;padding:10px;border:1px solid #ccc;border-radius:5px;}"
+        "</style>"
+        "</head><body>"
+        "<h1>ePAC v4.0 - Controle Remoto</h1>"
+        "<div class='status'>Menu State: <span id='menu-state'>MAIN</span></div>"
+        "<button class='button btn-dir' onclick='sendCommand(\"dir\")'>DIR</button><br>"
+        "<button class='button btn-fun' onclick='sendCommand(\"fun\")'>FUN</button><br>"
+        "<button class='button btn-esq' onclick='sendCommand(\"esq\")'>ESQ</button><br>"
+        "<script>"
+        "function sendCommand(cmd) {"
+        "  fetch('/cmd/' + cmd)"
+        "    .then(r => {"
+        "      if (!r.ok) throw new Error('HTTP ' + r.status);"
+        "      return r.text();"
+        "    })"
+        "    .then(data => {"
+        "      document.getElementById('menu-state').textContent = data;"
+        "    })"
+        "    .catch(err => {"
+        "      console.error('Falha comando:', err);"
+        "      document.getElementById('menu-state').textContent = 'ERROR';"
+        "    });"
+        "}"
+        "setInterval(() => {"
+        "  fetch('/status')"
+        "    .then(r => r.text())"
+        "    .then(data => {"
+        "      document.getElementById('menu-state').textContent = data;"
+        "    })"
+        "    .catch(err => {"
+        "      console.error('Falha status:', err);"
+        "    });"
+        "}, 1000);"
+        "</script>"
+        "</body></html>";
+
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_send(req, html, strlen(html));
+    return ESP_OK;
+}
+
+static esp_err_t cmd_common_handler(httpd_req_t *req, uint8_t simulated_button)
+{
+    const char *cmd_name = (simulated_button == BTN_DIR) ? "dir" :
+                           (simulated_button == BTN_FUN) ? "fun" :
+                           (simulated_button == BTN_ESQ) ? "esq" : "unknown";
+    ESP_LOGI(TAG, "Comando recebido: %s", cmd_name);
+
+    // Simular botão pressionado
+    button_state = simulated_button;
+    button_hold = false;
+    button_timer = 0;
+
+    // Processar navegação
+    menu_navigate();
+
+    // Reset para próximo comando
+    button_state = BTN_NONE;
+
+    const char *menu_names[] = {"MAIN", "DEV", "RUN", "CALIBRATE", "SHUTDOWN",
+                               "CAL_LOOP", "CAL_VOLT", "CAL_WARNING"};
+    const char *current_state = menu_names[menu_state];
+
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_send(req, current_state, strlen(current_state));
+    return ESP_OK;
+}
+
+// Handler para comando DIR
+static esp_err_t cmd_dir_handler(httpd_req_t *req)
+{
+    return cmd_common_handler(req, BTN_DIR);
+}
+
+// Handler para comando FUN
+static esp_err_t cmd_fun_handler(httpd_req_t *req)
+{
+    return cmd_common_handler(req, BTN_FUN);
+}
+
+// Handler para comando ESQ
+static esp_err_t cmd_esq_handler(httpd_req_t *req)
+{
+    return cmd_common_handler(req, BTN_ESQ);
+}
+
+// Handler para status
+static esp_err_t status_handler(httpd_req_t *req)
+{
+    const char *menu_names[] = {"MAIN", "DEV", "RUN", "CALIBRATE", "SHUTDOWN",
+                               "CAL_LOOP", "CAL_VOLT", "CAL_WARNING"};
+    const char *current_state = menu_names[menu_state];
+
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_send(req, current_state, strlen(current_state));
+    return ESP_OK;
+}
+
+/* ===== INICIALIZAÇÃO WIFI AP ===== */
+esp_err_t wifi_init_ap(void)
+{
+    ESP_LOGI(TAG, "Inicializando WiFi AP...");
+
+    // Criar interface de rede AP
+    esp_netif_create_default_wifi_ap();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    wifi_config_t wifi_config = {
+        .ap = {
+            .ssid = "ePAC-Control",
+            .ssid_len = strlen("ePAC-Control"),
+            .channel = 1,
+            .password = "12345678",
+            .max_connection = 4,
+            .authmode = WIFI_AUTH_WPA_WPA2_PSK
+        },
+    };
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_LOGI(TAG, "WiFi AP inicializado: SSID=ePAC-Control, PASS=12345678");
+    ESP_LOGI(TAG, "IP do servidor: 192.168.4.1");
+
+    return ESP_OK;
+}
+
+/* ===== INICIALIZAÇÃO DO SERVIDOR HTTP ===== */
+esp_err_t http_server_init(void)
+{
+    ESP_LOGI(TAG, "Inicializando servidor HTTP...");
+
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = 80;
+    config.max_uri_handlers = 8;
+
+    esp_err_t ret = httpd_start(&server, &config);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao iniciar servidor HTTP: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    // Registrar handlers
+    httpd_uri_t root_uri = {
+        .uri       = "/",
+        .method    = HTTP_GET,
+        .handler   = root_handler,
+        .user_ctx  = NULL
+    };
+    httpd_register_uri_handler(server, &root_uri);
+
+    httpd_uri_t cmd_dir_uri = {
+        .uri       = "/cmd/dir",
+        .method    = HTTP_GET,
+        .handler   = cmd_dir_handler,
+        .user_ctx  = NULL
+    };
+    httpd_register_uri_handler(server, &cmd_dir_uri);
+
+    httpd_uri_t cmd_fun_uri = {
+        .uri       = "/cmd/fun",
+        .method    = HTTP_GET,
+        .handler   = cmd_fun_handler,
+        .user_ctx  = NULL
+    };
+    httpd_register_uri_handler(server, &cmd_fun_uri);
+
+    httpd_uri_t cmd_esq_uri = {
+        .uri       = "/cmd/esq",
+        .method    = HTTP_GET,
+        .handler   = cmd_esq_handler,
+        .user_ctx  = NULL
+    };
+    httpd_register_uri_handler(server, &cmd_esq_uri);
+
+    httpd_uri_t status_uri = {
+        .uri       = "/status",
+        .method    = HTTP_GET,
+        .handler   = status_handler,
+        .user_ctx  = NULL
+    };
+    httpd_register_uri_handler(server, &status_uri);
+
+    ESP_LOGI(TAG, "Servidor HTTP iniciado na porta 80");
+    return ESP_OK;
 }
 
 /* ===== INICIALIZAÇÃO GERAL DO HARDWARE (FASE 1) ===== */
@@ -218,9 +432,25 @@ esp_err_t hw_init_all(void)
     return ESP_OK;
 }
 
-/* ===== LOOP PRINCIPAL (PLACEHOLDER) ===== */
 void app_main(void)
 {
+    printf("=== INICIANDO ePAC v4.0 ===\n");
+    ESP_LOGI(TAG, "=== INICIANDO ePAC v4.0 ===");
+
+    esp_err_t err;
+
+    // Inicializar NVS
+    err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+
+    // Inicializar TCP/IP stack
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
     // Cria semáforo para SD Card
     sdMutex = xSemaphoreCreateMutex();
     if (sdMutex == NULL) {
@@ -229,7 +459,7 @@ void app_main(void)
     }
 
     // Inicializa hardware (Fase 1)
-    esp_err_t err = hw_init_all();
+    err = hw_init_all();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Falha crítica na inicialização de hardware");
         fatal_error();
@@ -240,11 +470,41 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
     gpio_set_level(LED_BUILTIN, 0);
 
-    log_println("\n=== Fase 2: I2C, LCD e relés básicos configurados ===\n");
-    log_println("Próxima etapa: portar menu, navegação e lógica de captura");
+    ESP_LOGI(TAG, "Hardware inicializado com sucesso!");
 
-    // Loop infinito de validação inicial; a lógica principal virá na Fase 2
+    // Inicializar WiFi AP
+    err = wifi_init_ap();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao inicializar WiFi AP");
+        fatal_error();
+    }
+
+    // Inicializar HTTP server
+    err = http_server_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao inicializar HTTP server");
+        fatal_error();
+    }
+
+    log_println("\n=== Fase 2: WiFi AP e Web Server configurados ===");
+    log_println("Conecte-se a rede WiFi 'ePAC-Control' e acesse http://192.168.4.1");
+    log_println("Use os botoes na pagina web para controlar o menu.");
+
+    // Inicializar menu
+    err = menu_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao inicializar menu");
+        fatal_error();
+    }
+
+    // Exibir menu inicial
+    menu_refresh_display();
+
+    // Criar task para menu (10Hz)
+    xTaskCreate(menu_task, "menu_task", 2048, NULL, 5, NULL);
+
+    // Loop principal
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(1000));  // 1Hz
     }
 }

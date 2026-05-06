@@ -81,4 +81,27 @@ esp_err_t hw_init_power_fail_interrupt(void);
  */
 esp_err_t hw_init_watchdog(uint32_t timeout_ms);
 
+/* ===== FUNÇÕES LCD PÚBLICAS ===== */
+
+/**
+ * @brief Posiciona cursor do LCD
+ * @param row Linha (0 ou 1)
+ * @param col Coluna (0-15)
+ * @return ESP_OK se sucesso
+ */
+esp_err_t lcd_set_cursor(uint8_t row, uint8_t col);
+
+/**
+ * @brief Imprime texto no LCD a partir da posição atual
+ * @param text Texto a imprimir
+ * @return ESP_OK se sucesso
+ */
+esp_err_t lcd_print(const char *text);
+
+/**
+ * @brief Inicializa todo o hardware do sistema (função principal)
+ * @return ESP_OK se sucesso, ESP_FAIL caso contrário
+ */
+esp_err_t hw_init_all(void);
+
 #endif // HW_INIT_H
